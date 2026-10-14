@@ -98,12 +98,6 @@ function getAccrualRate(hireDate, ptoOverride) {
   const years = (new Date() - new Date(hireDate)) / (1000*60*60*24*365.25);
   return (ACCRUAL_RATES.find(r => years >= r.minYears && years < r.maxYears) || ACCRUAL_RATES[ACCRUAL_RATES.length-1]).hoursPerYear;
 }
-// Returns the accrual rate (full-time annual hours) as of a specific date
-function getAccrualRateAtDate(hireDate, asOfDate, ptoOverride) {
-  if (ptoOverride) return ptoOverride;
-  const years = (asOfDate - new Date(hireDate + "T00:00:00")) / (1000*60*60*24*365.25);
-  return (ACCRUAL_RATES.find(r => years >= r.minYears && years < r.maxYears) || ACCRUAL_RATES[ACCRUAL_RATES.length-1]).hoursPerYear;
-}
 // Returns the effective annual allotment for display -- prorated for part-time
 // unless an override is set (overrides are already the prorated annual figure)
 function annualAllotmentDisplay(hireDate, weeklyHours, ptoOverride) {
@@ -116,54 +110,15 @@ function weeklyAccrual(hireDate, weeklyHours, ptoOverride) {
   if (ptoOverride) return ptoOverride / 52;
   return (getAccrualRate(hireDate, null) / 52) * (weeklyHours / 40);
 }
-// Segmented accrual: accumulates hours between two dates, splitting at tier-boundary
-// anniversaries so each segment uses the correct rate for that period.
-function calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, periodStart, periodEnd) {
-  if (ptoOverride) {
-    // Override already represents the prorated full-year amount; just prorate by weeks
-    const weeks = (periodEnd - periodStart) / (1000*60*60*24*7);
-    return (ptoOverride / 52) * weeks;
-  }
-  const hire = new Date(hireDate + "T00:00:00");
-  // Build list of tier-change dates within the period (anniversary dates where tier changes)
-  const breakpoints = [periodStart];
-  // Check each tier boundary for anniversaries that fall within the period
-  ACCRUAL_RATES.forEach(rate => {
-    if (rate.minYears > 0 && rate.minYears < Infinity) {
-      // Anniversary when employee hits rate.minYears
-      const annivYear = hire.getFullYear() + rate.minYears;
-      const anniv = new Date(hire);
-      anniv.setFullYear(annivYear);
-      if (anniv > periodStart && anniv < periodEnd) {
-        breakpoints.push(new Date(anniv));
-      }
-    }
-  });
-  breakpoints.push(periodEnd);
-  breakpoints.sort((a,b) => a-b);
-  let total = 0;
-  for (let i = 0; i < breakpoints.length - 1; i++) {
-    const segStart = breakpoints[i];
-    const segEnd   = breakpoints[i+1];
-    if (segEnd <= segStart) continue;
-    // Use rate at the midpoint of the segment (avoids boundary edge cases)
-    const midpoint = new Date((segStart.getTime() + segEnd.getTime()) / 2);
-    const fullTimeRate = getAccrualRateAtDate(hireDate, midpoint, null);
-    const weeklyRate = (fullTimeRate / 52) * (weeklyHours / 40);
-    const weeks = (segEnd - segStart) / (1000*60*60*24*7);
-    total += weeklyRate * weeks;
-  }
-  return total;
-}
 function calcAccruedInYear(hireDate, weeklyHours, year, ptoOverride) {
   const now = new Date(), start = new Date(year, 0, 2);
   const end = new Date(Math.min(now.getTime(), new Date(year+1, 0, 1).getTime()));
   if (end <= start) return 0;
-  return calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, start, end);
+  return ((end - start) / (1000*60*60*24*7)) * weeklyAccrual(hireDate, weeklyHours, ptoOverride);
 }
 function calcAccruedEOY(hireDate, weeklyHours, year, ptoOverride) {
   const start = new Date(year, 0, 2), end = new Date(year+1, 0, 1);
-  return calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, start, end);
+  return ((end - start) / (1000*60*60*24*7)) * weeklyAccrual(hireDate, weeklyHours, ptoOverride);
 }
 function countWeekdays(start, end) {
   let c = 0;
@@ -647,7 +602,7 @@ function ProjectedBalance({emp}) {
     const target = new Date(targetDateStr+"T23:59:59");
     if (target<=now) return null;
     const start = new Date(pty,0,2);
-    const projAcc = r2(calcSegmentedAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null,start,target));
+    const projAcc = r2(((target-start)/(1000*60*60*24*7))*weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null));
     // All PTO up to target date (taken + scheduled, past and future up to target)
     const allPTO = entries.filter(e=>(e.type==="taken"||e.type==="scheduled")&&getPTOYear(e.date)===pty&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
     const scheduled = entries.filter(e=>e.type==="scheduled"&&new Date(e.date+"T12:00:00")>now&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
@@ -815,13 +770,14 @@ function HistoryView({emp, balance, onSave, onDelete}) {
 
 // ─── Report View ──────────────────────────────────────────────────────────────
 function ReportView({staff, calcBalance, calcEOYBalance, calcScheduled, calcNextRollover}) {
-  const [selected, setSelected] = useState(staff.map(s=>s.name));
+  const activeStaff = staff.filter(s=>!s.archived);
+  const [selected, setSelected] = useState(activeStaff.map(s=>s.name));
   const [generated, setGenerated] = useState(false);
 
-  function toggleAll() { setSelected(selected.length===staff.length ? [] : staff.map(s=>s.name)); }
+  function toggleAll() { setSelected(selected.length===activeStaff.length ? [] : activeStaff.map(s=>s.name)); }
   function toggleOne(name) { setSelected(s=>s.includes(name)?s.filter(x=>x!==name):[...s,name]); }
 
-  const reportData = staff.filter(s=>selected.includes(s.name)).map(emp=>({
+  const reportData = activeStaff.filter(s=>selected.includes(s.name)).map(emp=>({
     name:emp.name, lastName:lastName(emp.name), hireDate:emp.hireDate,
     weeklyHours:emp.weeklyHours,
     annualAllotment:annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null),
@@ -848,10 +804,10 @@ function ReportView({staff, calcBalance, calcEOYBalance, calcScheduled, calcNext
     h('h3', { style:{margin:"0 0 1rem",fontSize:16,fontWeight:600} }, "Generate Report"),
     h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10} },
       h('span', { style:{fontSize:13,color:C.textMid} }, `${selected.length} of ${staff.length} selected`),
-      h('button', { className:"ghost", onClick:toggleAll, style:{fontSize:12,padding:"4px 10px"} }, selected.length===staff.length?"Deselect all":"Select all")
+      h('button', { className:"ghost", onClick:toggleAll, style:{fontSize:12,padding:"4px 10px"} }, selected.length===activeStaff.length?"Deselect all":"Select all")
     ),
     h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:"1.25rem"} },
-      [...staff].sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(s =>
+      [...activeStaff].sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(s =>
         h('div', { key:s.name, onClick:()=>toggleOne(s.name),
           style:{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:8,cursor:"pointer",
             background:selected.includes(s.name)?`${C.accent}22`:C.card2,
@@ -1024,14 +980,15 @@ function AuditReportView({staff}) {
   const pty = currentPTOYear();
   const defaultStart = `${pty}-01-02`;
   const defaultEnd   = now.toISOString().split("T")[0];
+  const activeStaff = staff.filter(s=>!s.archived);
 
   const [startDate, setStartDate] = useState(defaultStart);
   const [endDate,   setEndDate]   = useState(defaultEnd);
-  const [selected,  setSelected]  = useState(staff.map(s=>s.name));
+  const [selected,  setSelected]  = useState(activeStaff.map(s=>s.name));
   const [generated, setGenerated] = useState(false);
   const [expanded,  setExpanded]  = useState(new Set());
 
-  function toggleAll() { setSelected(selected.length===staff.length ? [] : staff.map(s=>s.name)); }
+  function toggleAll() { setSelected(selected.length===activeStaff.length ? [] : activeStaff.map(s=>s.name)); }
   function toggleOne(name) { setSelected(s=>s.includes(name)?s.filter(x=>x!==name):[...s,name]); }
   function toggleExpand(name) { setExpanded(prev => { const next = new Set(prev); next.has(name)?next.delete(name):next.add(name); return next; }); }
 
@@ -1039,7 +996,7 @@ function AuditReportView({staff}) {
     if (!startDate || !endDate) return [];
     const start = new Date(startDate+"T00:00:00");
     const end   = new Date(endDate+"T23:59:59");
-    return staff
+    return activeStaff
       .filter(s => selected.includes(s.name))
       .map(emp => {
         const entries = (emp.entries||[]).filter(e => {
@@ -1089,7 +1046,7 @@ function AuditReportView({staff}) {
       h('button', { className:"ghost", onClick:toggleAll, style:{fontSize:12,padding:"4px 10px"} }, selected.length===staff.length?"Deselect all":"Select all")
     ),
     h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:"1.25rem"} },
-      [...staff].sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(s =>
+      [...activeStaff].sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(s =>
         h('div', { key:s.name, onClick:()=>toggleOne(s.name),
           style:{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",borderRadius:8,cursor:"pointer",
             background:selected.includes(s.name)?`${C.accent}22`:C.card2,
@@ -1202,7 +1159,7 @@ function HomeScreen({staffNames, needsAdminSetup, onEmployee, onAdmin, onAdminSe
     setLoading(false);
   }
 
-  const sortedNames = [...staffNames].sort((a,b) => lastName(a.name).localeCompare(lastName(b.name)));
+  const sortedNames = [...staffNames].filter(e=>!e.archived).sort((a,b) => lastName(a.name).localeCompare(lastName(b.name)));
 
   return h('div', { style:{maxWidth:420,margin:"0 auto",padding:"3rem 1rem",minHeight:"100vh"} },
     h('div', { style:{textAlign:"center",marginBottom:"2.5rem"} },
@@ -1484,6 +1441,7 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
   const [cp, setCp] = useState("");
   const [pinErr, setPinErr] = useState("");
   const [adjEmp, setAdjEmp] = useState(null);
+  const [showArchived, setShowArchived] = useState(false);
 
   function flash(m) { setMsg(m); setTimeout(()=>setMsg(""),4000); }
 
@@ -1516,6 +1474,14 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
     await adminSave(staff.map(e=>e.name===name?{...e,pin:null}:e));
     flash(`PIN reset for ${name}.`);
   }
+  async function archiveEmployee(name) {
+    await adminSave(staff.map(e=>e.name===name?{...e,archived:true}:e));
+    flash(`${name} archived.`);
+  }
+  async function restoreEmployee(name) {
+    await adminSave(staff.map(e=>e.name===name?{...e,archived:false}:e));
+    flash(`${name} restored.`);
+  }
   async function changeAdminPin() {
     if (np.length<4) { setPinErr("Min 4 digits."); return; }
     if (np!==cp) { setPinErr("Don't match."); return; }
@@ -1531,7 +1497,7 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
     flash("Entry removed.");
   }
 
-  const overviewData = staff.map(emp => ({
+  const overviewData = staff.filter(emp=>!emp.archived).map(emp => ({
     name:emp.name, lastName:lastName(emp.name),
     available:calcBalance(emp), eoy:calcEOYBalance(emp),
     accrued:calcAccruedInYear(emp.hireDate,emp.weeklyHours,currentPTOYear(),emp.ptoOverride||null),
@@ -1610,8 +1576,14 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
 
     // ── Manage tab ──
     tab==="manage" && h(Fragment, null,
-      [...staff].sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(emp =>
-        h(Card, { key:emp.name, style:{marginBottom:8} },
+      h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10} },
+        h('p', { style:{margin:0,fontSize:13,color:C.textMid} }, `${staff.filter(s=>!s.archived).length} active employees`),
+        h('button', { className:"ghost", onClick:()=>setShowArchived(s=>!s), style:{fontSize:12,padding:"5px 10px"} },
+          showArchived ? "Hide archived" : `Show archived (${staff.filter(s=>s.archived).length})`
+        )
+      ),
+      [...staff].filter(emp => showArchived ? emp.archived : !emp.archived).sort((a,b)=>lastName(a.name).localeCompare(lastName(b.name))).map(emp =>
+        h(Card, { key:emp.name, style:{marginBottom:8, opacity:emp.archived?0.6:1, borderColor:emp.archived?C.redDim:C.border} },
           adjEmp===emp.name && editing!==emp.name
             ? h('div', null,
                 h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"1rem"} },
@@ -1664,10 +1636,13 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                       )
                     )
                   ),
-                  h('div', { style:{display:"flex",gap:6} },
-                    h('button', { onClick:()=>{setAdjEmp(emp.name);setEditing(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Entries"),
-                    h('button', { onClick:()=>{startEdit(emp);setAdjEmp(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Edit"),
-                    h('button', { className:"danger", onClick:()=>resetPin(emp.name), style:{fontSize:12,padding:"5px 10px"} }, "Reset PIN")
+                  h('div', { style:{display:"flex",gap:6,flexWrap:"wrap"} },
+                    !emp.archived && h('button', { onClick:()=>{setAdjEmp(emp.name);setEditing(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Entries"),
+                    !emp.archived && h('button', { onClick:()=>{startEdit(emp);setAdjEmp(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Edit"),
+                    !emp.archived && h('button', { className:"danger", onClick:()=>resetPin(emp.name), style:{fontSize:12,padding:"5px 10px"} }, "Reset PIN"),
+                    emp.archived
+                      ? h('button', { onClick:()=>restoreEmployee(emp.name), style:{fontSize:12,padding:"5px 10px",color:C.greenText,borderColor:C.greenDim,background:C.greenDim+"33"} }, "Restore")
+                      : h('button', { onClick:()=>archiveEmployee(emp.name), style:{fontSize:12,padding:"5px 10px",color:C.amberText,borderColor:C.amberDim,background:C.amberDim+"33"} }, "Archive")
                   )
                 )
         )
