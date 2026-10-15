@@ -98,6 +98,12 @@ function getAccrualRate(hireDate, ptoOverride) {
   const years = (new Date() - new Date(hireDate)) / (1000*60*60*24*365.25);
   return (ACCRUAL_RATES.find(r => years >= r.minYears && years < r.maxYears) || ACCRUAL_RATES[ACCRUAL_RATES.length-1]).hoursPerYear;
 }
+// Returns the accrual rate (full-time annual hours) as of a specific date
+function getAccrualRateAtDate(hireDate, asOfDate, ptoOverride) {
+  if (ptoOverride) return ptoOverride;
+  const years = (asOfDate - new Date(hireDate + "T00:00:00")) / (1000*60*60*24*365.25);
+  return (ACCRUAL_RATES.find(r => years >= r.minYears && years < r.maxYears) || ACCRUAL_RATES[ACCRUAL_RATES.length-1]).hoursPerYear;
+}
 // Returns the effective annual allotment for display -- prorated for part-time
 // unless an override is set (overrides are already the prorated annual figure)
 function annualAllotmentDisplay(hireDate, weeklyHours, ptoOverride) {
@@ -110,15 +116,49 @@ function weeklyAccrual(hireDate, weeklyHours, ptoOverride) {
   if (ptoOverride) return ptoOverride / 52;
   return (getAccrualRate(hireDate, null) / 52) * (weeklyHours / 40);
 }
+// Segmented accrual: accumulates hours between two dates, splitting at tier-boundary
+// anniversaries so each segment uses the correct rate for that period.
+function calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, periodStart, periodEnd) {
+  if (ptoOverride) {
+    const weeks = (periodEnd - periodStart) / (1000*60*60*24*7);
+    return (ptoOverride / 52) * weeks;
+  }
+  const hire = new Date(hireDate + "T00:00:00");
+  const breakpoints = [periodStart];
+  ACCRUAL_RATES.forEach(rate => {
+    if (rate.minYears > 0 && rate.minYears < Infinity) {
+      const annivYear = hire.getFullYear() + rate.minYears;
+      const anniv = new Date(hire);
+      anniv.setFullYear(annivYear);
+      if (anniv > periodStart && anniv < periodEnd) {
+        breakpoints.push(new Date(anniv));
+      }
+    }
+  });
+  breakpoints.push(periodEnd);
+  breakpoints.sort((a,b) => a-b);
+  let total = 0;
+  for (let i = 0; i < breakpoints.length - 1; i++) {
+    const segStart = breakpoints[i];
+    const segEnd   = breakpoints[i+1];
+    if (segEnd <= segStart) continue;
+    const midpoint = new Date((segStart.getTime() + segEnd.getTime()) / 2);
+    const fullTimeRate = getAccrualRateAtDate(hireDate, midpoint, null);
+    const weeklyRate = (fullTimeRate / 52) * (weeklyHours / 40);
+    const weeks = (segEnd - segStart) / (1000*60*60*24*7);
+    total += weeklyRate * weeks;
+  }
+  return total;
+}
 function calcAccruedInYear(hireDate, weeklyHours, year, ptoOverride) {
   const now = new Date(), start = new Date(year, 0, 2);
   const end = new Date(Math.min(now.getTime(), new Date(year+1, 0, 1).getTime()));
   if (end <= start) return 0;
-  return ((end - start) / (1000*60*60*24*7)) * weeklyAccrual(hireDate, weeklyHours, ptoOverride);
+  return calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, start, end);
 }
 function calcAccruedEOY(hireDate, weeklyHours, year, ptoOverride) {
   const start = new Date(year, 0, 2), end = new Date(year+1, 0, 1);
-  return ((end - start) / (1000*60*60*24*7)) * weeklyAccrual(hireDate, weeklyHours, ptoOverride);
+  return calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, start, end);
 }
 function countWeekdays(start, end) {
   let c = 0;
@@ -602,7 +642,7 @@ function ProjectedBalance({emp}) {
     const target = new Date(targetDateStr+"T23:59:59");
     if (target<=now) return null;
     const start = new Date(pty,0,2);
-    const projAcc = r2(((target-start)/(1000*60*60*24*7))*weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null));
+    const projAcc = r2(calcSegmentedAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null,start,target));
     // All PTO up to target date (taken + scheduled, past and future up to target)
     const allPTO = entries.filter(e=>(e.type==="taken"||e.type==="scheduled")&&getPTOYear(e.date)===pty&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
     const scheduled = entries.filter(e=>e.type==="scheduled"&&new Date(e.date+"T12:00:00")>now&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
