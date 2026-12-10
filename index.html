@@ -266,7 +266,7 @@ function AdminTabBar({active, onChange}) {
 }
 
 function EmpTabBar({active, onChange}) {
-  const tabs = [{id:"balance",label:"Balance"},{id:"log",label:"Log PTO"},{id:"history",label:"History"},{id:"calendar",label:"Calendar"}];
+  const tabs = [{id:"balance",label:"Balance"},{id:"log",label:"Log PTO"},{id:"history",label:"My Entries"},{id:"calendar",label:"Calendar"}];
   return h('div', { style:{display:"flex",gap:4,background:C.card2,borderRadius:12,padding:4,marginBottom:"1.25rem"} },
     tabs.map(t => h('button', {
       key: t.id, onClick: () => onChange(t.id),
@@ -679,6 +679,56 @@ function ProjectedBalance({emp}) {
   );
 }
 
+// ─── Upcoming PTO helpers ─────────────────────────────────────────────────────
+// A future entry is a scheduled/taken entry dated after today. These can be
+// edited or removed by the employee; past entries must be corrected with ± Adjust.
+function isFutureEntry(e) {
+  return (e.type==="scheduled" || e.type==="taken") && new Date(e.date+"T12:00:00") > new Date();
+}
+
+// Remove button with an inline "Remove? Yes / No" confirmation
+function RemoveButton({onConfirm}) {
+  const [confirming, setConfirming] = useState(false);
+  if (confirming) return h('span', { style:{display:"inline-flex",gap:4,alignItems:"center"} },
+    h('span', { style:{fontSize:11,color:C.textMid} }, "Remove?"),
+    h('button', { className:"danger", onClick:()=>{setConfirming(false);onConfirm();}, style:{fontSize:11,padding:"3px 8px"} }, "Yes"),
+    h('button', { className:"ghost", onClick:()=>setConfirming(false), style:{fontSize:11,padding:"3px 8px"} }, "No")
+  );
+  return h('button', { className:"danger", onClick:()=>setConfirming(true), style:{fontSize:11,padding:"3px 8px"} }, "remove");
+}
+
+// Shown on the Balance tab so future PTO can be changed or cancelled right where it is seen
+function UpcomingPTO({emp, balance, onSave, onDelete}) {
+  const [editEntry, setEditEntry] = useState(null);
+  const upcoming = (emp.entries||[]).filter(isFutureEntry)
+    .sort((a,b)=>new Date(a.date+"T12:00:00")-new Date(b.date+"T12:00:00"));
+  if (upcoming.length===0) return null;
+  return h(Card, { style:{marginBottom:"1rem"} },
+    h('p', { style:{margin:"0 0 0.25rem",fontSize:11,fontWeight:600,color:C.textMid,textTransform:"uppercase",letterSpacing:"0.07em"} }, "Upcoming PTO"),
+    h('p', { style:{margin:"0 0 0.5rem",fontSize:12,color:C.textDim} }, "Plans changed? Edit or remove any upcoming entry here."),
+    upcoming.map((e,i) =>
+      h('div', { key:e.id, style:{padding:"10px 0",borderTop:i===0?"none":`1px solid ${C.border}`} },
+        editEntry?.id===e.id
+          ? h(EntryForm, { initial:e, balance, weeklyHours:emp.weeklyHours,
+              onSave:d=>{onSave(d,e.id);setEditEntry(null);},
+              onCancel:()=>setEditEntry(null) })
+          : h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"} },
+              h('div', null,
+                h('div', { style:{fontSize:14,fontWeight:500} },
+                  e.isRange?`${e.date} → ${e.endDate}`:e.date, " — ",
+                  h('span', { style:{color:C.greenText} }, `${fmt(e.hours)}h`)),
+                e.note && h('div', { style:{fontSize:12,color:C.textMid,marginTop:2} }, e.note)
+              ),
+              h('div', { style:{display:"flex",gap:6,alignItems:"center"} },
+                h('button', { className:"ghost", onClick:()=>setEditEntry(e), style:{fontSize:11,padding:"3px 8px"} }, "edit"),
+                h(RemoveButton, { onConfirm:()=>onDelete(e.id) })
+              )
+            )
+      )
+    )
+  );
+}
+
 // ─── History View ─────────────────────────────────────────────────────────────
 function HistoryView({emp, balance, onSave, onDelete}) {
   const [editEntry, setEditEntry] = useState(null);
@@ -719,7 +769,7 @@ function HistoryView({emp, balance, onSave, onDelete}) {
 
   return h(Card, null,
     h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"1rem",flexWrap:"wrap",gap:8} },
-      h('h3', { style:{margin:0,fontSize:16,fontWeight:600} }, "Activity history"),
+      h('h3', { style:{margin:0,fontSize:16,fontWeight:600} }, "All entries"),
       h('div', { style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"} },
         h('div', { style:{display:"flex",background:C.card2,borderRadius:8,overflow:"hidden",border:`1px solid ${C.border}`} },
           [["ptoDate","By PTO date"],["entryDate","By entry date"]].map(([v,l]) =>
@@ -742,6 +792,7 @@ function HistoryView({emp, balance, onSave, onDelete}) {
         )
       )
     ),
+    h('p', { style:{margin:"0 0 0.5rem",fontSize:12,color:C.textDim} }, "Upcoming entries can be edited or removed. To correct a past entry, use ± Adjust under Log PTO."),
     sorted.length===0 && h('p', { style:{color:C.textDim,fontSize:13,textAlign:"center",padding:"1.5rem 0"} }, "No entries yet."),
     sorted.map((e, idx) => {
       // Determine if we need to insert the Today divider before this entry
@@ -793,11 +844,11 @@ function HistoryView({emp, balance, onSave, onDelete}) {
                       ? h('div', { style:{position:"relative",display:"inline-block"} },
                           h('button', { className:"ghost", disabled:true,
                             style:{fontSize:11,padding:"3px 8px",opacity:.35,cursor:"not-allowed"},
-                            title:"To modify past PTO, use ± Adjust when logging" }, "edit")
+                            title:"Past entries can't be edited. Use ± Adjust under Log PTO to correct them." }, "edit")
                         )
                       : h(Fragment, null,
                           h('button', { className:"ghost", onClick:()=>setEditEntry(e), style:{fontSize:11,padding:"3px 8px"} }, "edit"),
-                          h('span', { style:{fontSize:11,color:C.textDim,padding:"3px 4px"} }, "· To cancel, use ± Adjust")
+                          future && h(RemoveButton, { onConfirm:()=>onDelete(e.id) })
                         )
                   )
                 )
@@ -1399,9 +1450,12 @@ function EmployeeScreen({emp: initialEmp, sessionPin, calcBalance, calcEOYBalanc
     if (editId) entries=entries.map(e=>e.id===editId?{...e,...data}:e);
     else entries=[...entries,{...data,id:Date.now()}];
     await persistEmp({...emp, entries});
-    flash("Entry saved!");
+    flash(editId ? "Entry updated." : (data.type==="scheduled" ? "Entry saved! You can edit or remove it anytime under Upcoming PTO." : "Entry saved!"));
   }
   async function delEntry(id) {
+    // Safety net: only future scheduled/taken entries can be removed by an employee
+    const target = (emp.entries||[]).find(e=>e.id===id);
+    if (!target || !isFutureEntry(target)) { flash("Past entries can't be removed. Use ± Adjust under Log PTO."); return; }
     await persistEmp({...emp, entries:(emp.entries||[]).filter(e=>e.id!==id)});
     flash("Entry removed.");
   }
@@ -1437,6 +1491,7 @@ function EmployeeScreen({emp: initialEmp, sessionPin, calcBalance, calcEOYBalanc
         h('p', { style:{margin:"0 0 0.75rem",fontSize:11,fontWeight:600,color:C.textMid,textTransform:"uppercase",letterSpacing:"0.07em"} }, "PTO year at a glance · Jan 2 – Jan 1"),
         h(Timeline, { accrued, taken, scheduled, rollover:emp.rolloverHours||0, annualAllotment })
       ),
+      h(UpcomingPTO, { emp, balance, onSave:saveEntry, onDelete:delEntry }),
       h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8} },
         statCards.map(({label,value,color}) =>
           h('div', { key:label, style:{background:C.card2,borderRadius:12,padding:"0.75rem 1rem",border:`1px solid ${C.border}`} },
