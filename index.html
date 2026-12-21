@@ -93,6 +93,25 @@ function currentPTOYear() {
   const n = new Date();
   return (n.getMonth() === 0 && n.getDate() === 1) ? n.getFullYear() - 1 : n.getFullYear();
 }
+// ─── PTO override helpers ─────────────────────────────────────────────────────
+// An override (hrs/yr) can carry an optional effective date (emp.ptoOverrideFrom, "YYYY-MM-DD").
+// ovrOf(emp) returns null, a plain number (no date), or {hours, from}.
+function ovrOf(emp) {
+  if (!emp || !emp.ptoOverride) return null;
+  return emp.ptoOverrideFrom ? { hours:Number(emp.ptoOverride), from:emp.ptoOverrideFrom } : Number(emp.ptoOverride);
+}
+function ovrParts(o) {
+  if (!o) return null;
+  if (typeof o === "object") return { hours:o.hours, fromDate:o.from ? new Date(o.from+"T00:00:00") : null };
+  return { hours:o, fromDate:null };
+}
+// Override hours if the override is in effect today, otherwise null
+function ovrHoursNow(o) {
+  const p = ovrParts(o);
+  return p && (!p.fromDate || new Date() >= p.fromDate) ? p.hours : null;
+}
+function activeOverrideHours(emp) { return ovrHoursNow(ovrOf(emp)); }
+
 function getAccrualRate(hireDate, ptoOverride) {
   if (ptoOverride) return ptoOverride;
   const years = (new Date() - new Date(hireDate)) / (1000*60*60*24*365.25);
@@ -107,21 +126,25 @@ function getAccrualRateAtDate(hireDate, asOfDate, ptoOverride) {
 // Returns the effective annual allotment for display -- prorated for part-time
 // unless an override is set (overrides are already the prorated annual figure)
 function annualAllotmentDisplay(hireDate, weeklyHours, ptoOverride) {
-  if (ptoOverride) return ptoOverride;
+  const oh = ovrHoursNow(ptoOverride);
+  if (oh) return oh;
   const fullTimeRate = getAccrualRate(hireDate, null);
   return r2(fullTimeRate * (weeklyHours / 40));
 }
 function weeklyAccrual(hireDate, weeklyHours, ptoOverride) {
   // If override is set it already represents the prorated annual hours -- don't scale again
-  if (ptoOverride) return ptoOverride / 52;
+  const oh = ovrHoursNow(ptoOverride);
+  if (oh) return oh / 52;
   return (getAccrualRate(hireDate, null) / 52) * (weeklyHours / 40);
 }
 // Segmented accrual: accumulates hours between two dates, splitting at tier-boundary
 // anniversaries so each segment uses the correct rate for that period.
 function calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, periodStart, periodEnd) {
-  if (ptoOverride) {
+  const ovr = ovrParts(ptoOverride);
+  // Override with no effective date: applies to the whole period
+  if (ovr && !ovr.fromDate) {
     const weeks = (periodEnd - periodStart) / (1000*60*60*24*7);
-    return (ptoOverride / 52) * weeks;
+    return (ovr.hours / 52) * weeks;
   }
   const hire = new Date(hireDate + "T00:00:00");
   const breakpoints = [periodStart];
@@ -135,6 +158,10 @@ function calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, periodStart, p
       }
     }
   });
+  // Override with an effective date: split the period where the override switches on
+  if (ovr && ovr.fromDate > periodStart && ovr.fromDate < periodEnd) {
+    breakpoints.push(new Date(ovr.fromDate));
+  }
   breakpoints.push(periodEnd);
   breakpoints.sort((a,b) => a-b);
   let total = 0;
@@ -143,8 +170,14 @@ function calcSegmentedAccrual(hireDate, weeklyHours, ptoOverride, periodStart, p
     const segEnd   = breakpoints[i+1];
     if (segEnd <= segStart) continue;
     const midpoint = new Date((segStart.getTime() + segEnd.getTime()) / 2);
-    const fullTimeRate = getAccrualRateAtDate(hireDate, midpoint, null);
-    const weeklyRate = (fullTimeRate / 52) * (weeklyHours / 40);
+    let weeklyRate;
+    if (ovr && midpoint >= ovr.fromDate) {
+      // Override is in effect for this segment (already the prorated annual figure)
+      weeklyRate = ovr.hours / 52;
+    } else {
+      const fullTimeRate = getAccrualRateAtDate(hireDate, midpoint, null);
+      weeklyRate = (fullTimeRate / 52) * (weeklyHours / 40);
+    }
     const weeks = (segEnd - segStart) / (1000*60*60*24*7);
     total += weeklyRate * weeks;
   }
