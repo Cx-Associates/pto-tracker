@@ -675,7 +675,7 @@ function ProjectedBalance({emp}) {
     const target = new Date(targetDateStr+"T23:59:59");
     if (target<=now) return null;
     const start = new Date(pty,0,2);
-    const projAcc = r2(calcSegmentedAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null,start,target));
+    const projAcc = r2(calcSegmentedAccrual(emp.hireDate,emp.weeklyHours,ovrOf(emp),start,target));
     // All PTO up to target date (taken + scheduled, past and future up to target)
     const allPTO = entries.filter(e=>(e.type==="taken"||e.type==="scheduled")&&getPTOYear(e.date)===pty&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
     const scheduled = entries.filter(e=>e.type==="scheduled"&&new Date(e.date+"T12:00:00")>now&&new Date(e.date+"T12:00:00")<=target).reduce((a,e)=>a+e.hours,0);
@@ -783,7 +783,7 @@ function HistoryView({emp, balance, onSave, onDelete}) {
 
   const accrualEvents = useMemo(() => {
     if (!showAccruals) return [];
-    const evts=[], dailyRate=r2(weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null)/7);
+    const evts=[], dailyRate=r2(weeklyAccrual(emp.hireDate,emp.weeklyHours,ovrOf(emp))/7);
     const start=new Date(pty,0,2), today=new Date();
     const cutoff=showAllAccruals?start:new Date(today.getTime()-30*24*60*60*1000);
     const effectiveStart=cutoff>start?cutoff:start;
@@ -904,13 +904,13 @@ function ReportView({staff, calcBalance, calcEOYBalance, calcScheduled, calcNext
   const reportData = activeStaff.filter(s=>selected.includes(s.name)).map(emp=>({
     name:emp.name, lastName:lastName(emp.name), hireDate:emp.hireDate,
     weeklyHours:emp.weeklyHours,
-    annualAllotment:annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null),
-    weeklyRate:fmt(weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null)),
+    annualAllotment:annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,ovrOf(emp)),
+    weeklyRate:fmt(weeklyAccrual(emp.hireDate,emp.weeklyHours,ovrOf(emp))),
     rollover:fmt(emp.rolloverHours||0),
-    accruedYTD:fmt(calcAccruedInYear(emp.hireDate,emp.weeklyHours,currentPTOYear(),emp.ptoOverride||null)),
+    accruedYTD:fmt(calcAccruedInYear(emp.hireDate,emp.weeklyHours,currentPTOYear(),ovrOf(emp))),
     takenYTD:fmt(calcTakenYTD(emp)), scheduled:fmt(calcScheduled(emp)),
     available:fmt(calcBalance(emp)), eoyEst:fmt(calcEOYBalance(emp)),
-    nextRollover:fmt(calcNextRollover(emp)), ptoOverride:emp.ptoOverride||""
+    nextRollover:fmt(calcNextRollover(emp)), ptoOverride:activeOverrideHours(emp)||""
   }));
 
   function exportCSV() {
@@ -1457,10 +1457,10 @@ function EmployeeScreen({emp: initialEmp, sessionPin, calcBalance, calcEOYBalanc
 
   const balance=calcBalance(emp), eoy=calcEOYBalance(emp), scheduled=calcScheduled(emp);
   const pty=currentPTOYear();
-  const accrued=calcAccruedInYear(emp.hireDate,emp.weeklyHours,pty,emp.ptoOverride||null);
+  const accrued=calcAccruedInYear(emp.hireDate,emp.weeklyHours,pty,ovrOf(emp));
   const taken=calcTakenYTD(emp), nextRollover=calcNextRollover(emp);
-  const annualAllotment=annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null);
-  const wklyRate=weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null);
+  const annualAllotment=annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,ovrOf(emp));
+  const wklyRate=weeklyAccrual(emp.hireDate,emp.weeklyHours,ovrOf(emp));
   const hireYrs=((new Date()-new Date(emp.hireDate))/(1000*60*60*24*365.25)).toFixed(1);
 
   function flash(m) { setMsg(m); setTimeout(()=>setMsg(""),5000); }
@@ -1507,7 +1507,7 @@ function EmployeeScreen({emp: initialEmp, sessionPin, calcBalance, calcEOYBalanc
   return h('div', { style:{maxWidth:560,margin:"0 auto",padding:"1.5rem 1rem",minHeight:"100vh"} },
     showChangePin && h(ChangePinModal, { emp, onClose:()=>setShowChangePin(false), onSave:saveNewPin }),
     h(TopBar, { title:emp.name,
-      sub:`${hireYrs} yrs · ${emp.weeklyHours}h/wk${emp.ptoOverride?" · Override: "+emp.ptoOverride+"h/yr":""}`,
+      sub:`${hireYrs} yrs · ${emp.weeklyHours}h/wk${activeOverrideHours(emp)?" · Override: "+activeOverrideHours(emp)+"h/yr":""}`,
       onSignOut, onChangePin:()=>setShowChangePin(true) }),
     msg && h('div', { style:{background:`${C.green}22`,border:`1px solid ${C.green}44`,borderRadius:10,padding:"10px 16px",margin:"0 0 1rem",fontSize:14,color:C.greenText,fontWeight:500,textAlign:"center"} }, msg),
     h(EmpTabBar, { active:tab, onChange:t=>setTab(t) }),
@@ -1583,12 +1583,13 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
   function startEdit(emp) {
     setEditing(emp.name);
     setForm({ name:emp.name, hireDate:emp.hireDate, weeklyHours:emp.weeklyHours,
-      rolloverHours:emp.rolloverHours||0, ptoOverride:emp.ptoOverride||"", newPin:"" });
+      rolloverHours:emp.rolloverHours||0, ptoOverride:emp.ptoOverride||"", ptoOverrideFrom:emp.ptoOverrideFrom||"", newPin:"" });
   }
   async function saveEdit() {
     const updates = { name:form.name, hireDate:form.hireDate,
       weeklyHours:parseFloat(form.weeklyHours)||40, rolloverHours:parseFloat(form.rolloverHours)||0,
-      ptoOverride:form.ptoOverride?parseFloat(form.ptoOverride):null };
+      ptoOverride:form.ptoOverride?parseFloat(form.ptoOverride):null,
+      ptoOverrideFrom:(form.ptoOverride && form.ptoOverrideFrom) ? form.ptoOverrideFrom : null };
     if (form.newPin && form.newPin.length>=4) updates.pin = hashPin(form.newPin);
     await adminSave(staff.map(e=>e.name===editing?{...e,...updates}:e));
     setEditing(null); flash("Saved.");
@@ -1628,11 +1629,11 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
   const overviewData = staff.filter(emp=>!emp.archived).map(emp => ({
     name:emp.name, lastName:lastName(emp.name),
     available:calcBalance(emp), eoy:calcEOYBalance(emp),
-    accrued:calcAccruedInYear(emp.hireDate,emp.weeklyHours,currentPTOYear(),emp.ptoOverride||null),
+    accrued:calcAccruedInYear(emp.hireDate,emp.weeklyHours,currentPTOYear(),ovrOf(emp)),
     taken:calcTakenYTD(emp), scheduled:calcScheduled(emp),
-    allotment:annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null),
-    wklyRate:weeklyAccrual(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null),
-    nextRollover:calcNextRollover(emp), ptoOverride:emp.ptoOverride||null, _emp:emp
+    allotment:annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,ovrOf(emp)),
+    wklyRate:weeklyAccrual(emp.hireDate,emp.weeklyHours,ovrOf(emp)),
+    nextRollover:calcNextRollover(emp), ptoOverride:activeOverrideHours(emp), _emp:emp
   }));
 
   const {sorted:ovSorted, col:ovCol, dir:ovDir, onSort:ovSort} = useSort(overviewData, "lastName", "asc");
@@ -1745,6 +1746,7 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                     h(Field, { label:"Weekly hours" }, h('input', { type:"number", min:"1", max:"80", step:"0.01", value:form.weeklyHours, onChange:e=>setForm({...form,weeklyHours:e.target.value}) })),
                     h(Field, { label:"Rollover hrs" }, h('input', { type:"number", step:"0.01", value:form.rolloverHours, onChange:e=>setForm({...form,rolloverHours:e.target.value}) })),
                     h(Field, { label:"PTO override (hrs/yr)", hint:"Leave blank for tenure-based" }, h('input', { type:"number", step:"1", value:form.ptoOverride, onChange:e=>setForm({...form,ptoOverride:e.target.value}), placeholder:"e.g. 256" })),
+                    h(Field, { label:"Override effective date", hint:"Optional. Leave blank to apply to the whole current PTO year. Tenure rate applies before this date." }, h('input', { type:"date", value:form.ptoOverrideFrom||"", onChange:e=>setForm({...form,ptoOverrideFrom:e.target.value}) })),
                     h(Field, { label:"Set PIN", hint:"Min 4 digits. Leave blank to keep existing." }, h('input', { type:"password", maxLength:8, value:form.newPin||"", onChange:e=>setForm({...form,newPin:e.target.value}), placeholder:"New PIN" }))
                   ),
                   h('div', { style:{display:"flex",gap:8,marginTop:10} },
@@ -1758,8 +1760,9 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                     h('div', null,
                       h('div', { style:{fontWeight:600,fontSize:14,color:C.text} }, emp.name),
                       h('div', { style:{fontSize:12,color:C.textMid} },
-                        `Hired ${emp.hireDate} · ${emp.weeklyHours}h/wk · ${annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,emp.ptoOverride||null)}h/yr`,
+                        `Hired ${emp.hireDate} · ${emp.weeklyHours}h/wk · ${annualAllotmentDisplay(emp.hireDate,emp.weeklyHours,ovrOf(emp))}h/yr`,
                         emp.ptoOverride?" ★":"",
+                        emp.ptoOverride && emp.ptoOverrideFrom && !activeOverrideHours(emp) && h('span', { style:{marginLeft:8,color:C.accentText} }, `· ${emp.ptoOverride}h/yr starts ${emp.ptoOverrideFrom}`),
                         !emp.pin && h('span', { style:{marginLeft:8,color:C.amberText} }, "· no PIN")
                       )
                     )
@@ -1856,7 +1859,7 @@ function App() {
   const calcBalance = emp => {
     if (!emp) return 0;
     const pty=currentPTOYear(),
-      acc=calcAccruedInYear(emp.hireDate,emp.weeklyHours,pty,emp.ptoOverride||null),
+      acc=calcAccruedInYear(emp.hireDate,emp.weeklyHours,pty,ovrOf(emp)),
       now=new Date(),
       // Include both taken and past scheduled entries
       taken=(emp.entries||[]).filter(e=>getPTOYear(e.date)===pty&&(e.type==="taken"||e.type==="scheduled")&&new Date(e.date+"T12:00:00")<=now).reduce((a,e)=>a+e.hours,0),
@@ -1867,7 +1870,7 @@ function App() {
   const calcEOYBalance = emp => {
     if (!emp) return 0;
     const pty=currentPTOYear(),
-      acc=calcAccruedEOY(emp.hireDate,emp.weeklyHours,pty,emp.ptoOverride||null),
+      acc=calcAccruedEOY(emp.hireDate,emp.weeklyHours,pty,ovrOf(emp)),
       allPTO=(emp.entries||[]).filter(e=>getPTOYear(e.date)===pty&&(e.type==="taken"||e.type==="scheduled")).reduce((a,e)=>a+e.hours,0),
       adj=(emp.entries||[]).filter(e=>e.type==="adjustment"&&getPTOYear(e.date)===pty).reduce((a,e)=>a+e.hours,0);
     return (emp.rolloverHours||0)+acc-allPTO+adj;
