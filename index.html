@@ -215,6 +215,76 @@ function yearProgress() {
   return Math.max(0, Math.min(1, (n-s)/(e-s)));
 }
 function r2(v) { return Math.round(v*100)/100; }
+// "Today" and date strings based on the user's own computer clock/time zone (not UTC)
+function localDateStr(d) {
+  d = d || new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+// ─── Entries export (CSV laid out like My Entries) ────────────────────────────
+function csvCell(v) { const s = v===null||v===undefined ? "" : String(v); return `"${s.replace(/"/g,'""')}"`; }
+function exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, startDate, endDate) {
+  const now = new Date(), pty = currentPTOYear();
+  const rollover = emp.rolloverHours||0;
+  const accrued = calcAccruedInYear(emp.hireDate,emp.weeklyHours,pty,ovrOf(emp));
+  const inYr = (emp.entries||[]).filter(e=>getPTOYear(e.date)===pty);
+  const takenEntries = inYr.filter(e=>(e.type==="taken"||e.type==="scheduled")&&new Date(e.date+"T12:00:00")<=now).reduce((a,e)=>a+e.hours,0);
+  const adjNet = inYr.filter(e=>e.type==="adjustment").reduce((a,e)=>a+e.hours,0);
+  const rows = [];
+  rows.push(["PTO Entries Export"]);
+  rows.push(["Employee", emp.name]);
+  rows.push(["Exported", now.toLocaleString()]);
+  rows.push([]);
+  rows.push(["Date range", `${startDate||"beginning"} to ${endDate||"latest"}`]);
+  rows.push([]);
+  rows.push([`Balance summary as of today - PTO year ${pty} (Jan 2 - Jan 1)`, "Hours"]);
+  rows.push(["Rollover from last year", fmt(rollover)]);
+  rows.push(["+ Accrued YTD", fmt(accrued)]);
+  rows.push(["- PTO taken (taken + past scheduled entries)", fmt(takenEntries)]);
+  rows.push(["+/- Adjustments (net effect on balance)", fmt(adjNet)]);
+  rows.push(["= Balance today", fmt(calcBalance(emp))]);
+  rows.push(["Taken YTD (as shown in app, incl. adjustments)", fmt(calcTakenYTD(emp))]);
+  rows.push(["Upcoming scheduled", fmt(calcScheduled(emp))]);
+  rows.push(["Est. end-of-year balance", fmt(calcEOYBalance(emp))]);
+  rows.push([]);
+  // Entries are included when their (start) date falls within the chosen range
+  const inRange = [...(emp.entries||[])].filter(e => (!startDate || e.date>=startDate) && (!endDate || e.date<=endDate));
+  const rangeLabel = `${startDate||"beginning"} to ${endDate||"latest"}`;
+  const rTaken = inRange.filter(e=>e.type!=="adjustment"&&new Date(e.date+"T12:00:00")<=now).reduce((a,e)=>a+e.hours,0);
+  const rSched = inRange.filter(e=>e.type==="scheduled"&&new Date(e.date+"T12:00:00")>now).reduce((a,e)=>a+e.hours,0);
+  const rAdj = inRange.filter(e=>e.type==="adjustment").reduce((a,e)=>a+e.hours,0);
+  rows.push([`Totals for selected range (${rangeLabel})`, "Hours"]);
+  rows.push(["PTO taken (taken + past scheduled entries)", fmt(rTaken)]);
+  rows.push(["Upcoming scheduled", fmt(rSched)]);
+  rows.push(["Adjustments (net effect on balance)", fmt(rAdj)]);
+  rows.push(["Net effect on balance", fmt(rAdj-rTaken-rSched)]);
+  rows.push([]);
+  rows.push([`Entries ${rangeLabel} (oldest first)`]);
+  rows.push(["PTO Date","End Date","Type","Hours","Effect on Balance","Note","Added By","PTO Year","Status"]);
+  if (inRange.length===0) rows.push(["No entries in this date range."]);
+  inRange
+    .sort((a,b)=>new Date(a.date+"T12:00:00")-new Date(b.date+"T12:00:00"))
+    .forEach(e => {
+      const past = new Date(e.date+"T12:00:00")<=now;
+      let type, hours, effect;
+      if (e.type==="adjustment") {
+        type = "adjustment";
+        // Same display rule as My Entries: user adjustments show what they entered; admin as stored
+        const display = e.addedBy==="admin" ? e.hours : -e.hours;
+        hours = `${display>0?"+":""}${fmt(display)}`;
+        effect = fmt(e.hours);
+      } else {
+        type = e.type==="scheduled" && past ? "taken" : e.type;
+        hours = fmt(e.hours);
+        effect = fmt(-e.hours);
+      }
+      rows.push([e.date, e.endDate||"", type, hours, effect, e.note||"", e.addedBy==="admin"?"admin":"employee", getPTOYear(e.date), past?"past":"upcoming"]);
+    });
+  const csv = rows.map(r=>r.map(csvCell).join(",")).join("\r\n");
+  const a = document.createElement("a");
+  a.href = "data:text/csv;charset=utf-8,"+encodeURIComponent("\uFEFF"+csv);
+  a.download = `PTO_Entries_${emp.name.replace(/\s+/g,"_")}_${startDate||"start"}_to_${endDate||localDateStr()}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+}
 function fmt(v) { return r2(Number(v)).toFixed(2); }
 function lastName(name) { const p = name.trim().split(" "); return p[p.length-1]; }
 
@@ -517,7 +587,7 @@ function MiniCalendar({entries, isAdmin, allStaff}) {
 
 // ─── Entry Form ───────────────────────────────────────────────────────────────
 function EntryForm({initial, balance, onSave, onCancel, weeklyHours}) {
-  const now = new Date().toISOString().split("T")[0];
+  const now = localDateStr();
   const [date, setDate]     = useState(initial?.date || now);
   const [endDate, setEndDate]= useState(initial?.endDate || "");
   const [useRange, setUseRange]= useState(!!initial?.isRange);
@@ -612,6 +682,48 @@ function EntryForm({initial, balance, onSave, onCancel, weeklyHours}) {
   );
 }
 
+// ─── Export Entries (button + date range dialog) ──────────────────────────────
+function ExportEntriesButton({emp, calcBalance, calcEOYBalance, calcScheduled, label="Export CSV", className, style}) {
+  const pty = currentPTOYear();
+  const [open, setOpen] = useState(false);
+  const [start, setStart] = useState(`${pty}-01-02`);
+  const [end, setEnd] = useState(`${pty+1}-01-01`);
+  const [err, setErr] = useState("");
+  function setPreset(s, e) { setStart(s); setEnd(e); setErr(""); }
+  function doExport() {
+    if (!start || !end) { setErr("Pick both a start and end date."); return; }
+    if (end < start) { setErr("End date must be on or after the start date."); return; }
+    exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, start, end);
+    setOpen(false);
+  }
+  const presetBtn = (lbl, s, e) => h('button', { onClick:()=>setPreset(s,e),
+    style:{fontSize:11,padding:"4px 8px",borderRadius:7,background:start===s&&end===e?`${C.accent}33`:"transparent",
+      border:`1px solid ${start===s&&end===e?C.accent:C.border}`,color:start===s&&end===e?C.accentText:C.textMid} }, lbl);
+  return h(Fragment, null,
+    h('button', { className, onClick:()=>{setErr("");setOpen(true);}, style }, label),
+    open && h('div', { onClick:e=>{if(e.target===e.currentTarget)setOpen(false);},
+      style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.7)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:100,padding:"1rem"} },
+      h('div', { style:{background:C.card,border:`1px solid ${C.border}`,borderRadius:16,padding:"1.5rem",width:"100%",maxWidth:380,textAlign:"left"} },
+        h('h3', { style:{margin:"0 0 0.25rem",fontSize:16,fontWeight:600,color:C.text} }, "Export entries"),
+        h('p', { style:{margin:"0 0 1rem",fontSize:12,color:C.textMid} }, `${emp.name} · entries whose start date falls in the range`),
+        h('div', { style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12} },
+          presetBtn(`PTO year ${pty}`, `${pty}-01-02`, `${pty+1}-01-01`),
+          presetBtn(`PTO year ${pty-1}`, `${pty-1}-01-02`, `${pty}-01-01`),
+          presetBtn("Year to date", `${pty}-01-02`, localDateStr())
+        ),
+        h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10} },
+          h(Field, { label:"Start date" }, h('input', { type:"date", value:start, onChange:e=>{setStart(e.target.value);setErr("");} })),
+          h(Field, { label:"End date" }, h('input', { type:"date", value:end, min:start, onChange:e=>{setEnd(e.target.value);setErr("");} }))
+        ),
+        err && h('p', { style:{color:C.red,fontSize:13,margin:"0 0 8px"} }, err),
+        h('div', { style:{display:"flex",gap:8} },
+          h('button', { className:"primary", onClick:doExport, style:{flex:2} }, "Download CSV"),
+          h('button', { onClick:()=>setOpen(false), style:{flex:1} }, "Cancel")
+        )
+      )
+    )
+  );
+}
 // ─── Change PIN Modal ─────────────────────────────────────────────────────────
 function ChangePinModal({emp, onClose, onSave}) {
   const [step, setStep] = useState(1);
@@ -665,7 +777,7 @@ function ChangePinModal({emp, onClose, onSave}) {
 // ─── Projected Balance ────────────────────────────────────────────────────────
 function ProjectedBalance({emp}) {
   const [projDate, setProjDate] = useState("");
-  const now = new Date(), minDate = now.toISOString().split("T")[0];
+  const now = new Date(), minDate = localDateStr(now);
   const pty = currentPTOYear(), entries = emp.entries||[];
   const adjTotal = entries.filter(e=>e.type==="adjustment"&&getPTOYear(e.date)===pty).reduce((a,e)=>a+e.hours,0);
   const takenYTD = calcTakenYTD(emp);
@@ -763,14 +875,14 @@ function UpcomingPTO({emp, balance, onSave, onDelete}) {
 }
 
 // ─── History View ─────────────────────────────────────────────────────────────
-function HistoryView({emp, balance, onSave, onDelete}) {
+function HistoryView({emp, balance, onSave, onDelete, exportProps}) {
   const [editEntry, setEditEntry] = useState(null);
   const [sortBy, setSortBy] = useState("ptoDate");
   const [showAccruals, setShowAccruals] = useState(false);
   const [showAllAccruals, setShowAllAccruals] = useState(false);
   const pty = currentPTOYear();
   const now = new Date();
-  const todayStr = now.toISOString().split("T")[0];
+  const todayStr = localDateStr(now);
 
   // An entry is "past" if it's a taken or scheduled entry dated on or before today
   function isPastTaken(e) {
@@ -788,7 +900,7 @@ function HistoryView({emp, balance, onSave, onDelete}) {
     const cutoff=showAllAccruals?start:new Date(today.getTime()-30*24*60*60*1000);
     const effectiveStart=cutoff>start?cutoff:start;
     for (let d=new Date(effectiveStart); d<=today; d.setDate(d.getDate()+1)) {
-      const dateStr=d.toISOString().split("T")[0];
+      const dateStr=localDateStr(d);
       evts.push({id:`accrual-${dateStr}`,type:"accrual",date:dateStr,entryDate:dateStr,hours:dailyRate,note:"Daily accrual",isAccrual:true});
     }
     return evts;
@@ -822,7 +934,8 @@ function HistoryView({emp, balance, onSave, onDelete}) {
         showAccruals && h('button', { onClick:()=>setShowAllAccruals(s=>!s),
           style:{padding:"5px 12px",fontSize:12,borderRadius:8,background:"transparent",border:`1px solid ${C.border}`,color:C.textMid} },
           showAllAccruals?"Last 30 days":"Show all YTD"
-        )
+        ),
+        exportProps && h(ExportEntriesButton, { emp, ...exportProps, className:"primary", style:{padding:"5px 12px",fontSize:12,borderRadius:8} })
       )
     ),
     h('p', { style:{margin:"0 0 0.5rem",fontSize:12,color:C.textDim} }, "Upcoming entries can be edited or removed. To correct a past entry, use ± Adjust under Log PTO."),
@@ -918,7 +1031,7 @@ function ReportView({staff, calcBalance, calcEOYBalance, calcScheduled, calcNext
     const rows=reportData.map(r=>[r.name,r.hireDate,r.weeklyHours,r.ptoOverride,r.annualAllotment,r.weeklyRate,r.rollover,r.accruedYTD,r.takenYTD,r.scheduled,r.available,r.eoyEst,r.nextRollover]);
     const csv=[hdr,...rows].map(r=>r.map(v=>`"${v}"`).join(",")).join("\n");
     const a=document.createElement("a");a.href="data:text/csv;charset=utf-8,"+encodeURIComponent(csv);
-    a.download=`PTO_Report_${new Date().toISOString().split("T")[0]}.csv`;a.click();
+    a.download=`PTO_Report_${localDateStr()}.csv`;a.click();
   }
 
   const pty=currentPTOYear(), reportDate=new Date().toLocaleDateString("en-US",{year:"numeric",month:"long",day:"numeric"});
@@ -996,7 +1109,7 @@ function ReportView({staff, calcBalance, calcEOYBalance, calcScheduled, calcNext
 
 // ─── Admin Entry Form ─────────────────────────────────────────────────────────
 function AdminEntryForm({balance, onSave, onCancel, weeklyHours}) {
-  const now = new Date().toISOString().split("T")[0];
+  const now = localDateStr();
   const [date, setDate]       = useState(now);
   const [endDate, setEndDate] = useState("");
   const [useRange, setUseRange]= useState(false);
@@ -1103,7 +1216,7 @@ function AuditReportView({staff}) {
   const now = new Date();
   const pty = currentPTOYear();
   const defaultStart = `${pty}-01-02`;
-  const defaultEnd   = now.toISOString().split("T")[0];
+  const defaultEnd   = localDateStr(now);
   const activeStaff = staff.filter(s=>!s.archived);
 
   const [startDate, setStartDate] = useState(defaultStart);
@@ -1551,7 +1664,7 @@ function EmployeeScreen({emp: initialEmp, sessionPin, calcBalance, calcEOYBalanc
       h('h3', { style:{margin:"0 0 1.25rem",fontSize:16,fontWeight:600} }, "Log PTO"),
       h(EntryForm, { balance, weeklyHours:emp.weeklyHours, onSave:d=>{saveEntry(d);setTab("balance");}, onCancel:()=>setTab("balance") })
     ),
-    tab==="history" && h(HistoryView, { emp, balance, onSave:saveEntry, onDelete:delEntry }),
+    tab==="history" && h(HistoryView, { emp, balance, onSave:saveEntry, onDelete:delEntry, exportProps:{calcBalance,calcEOYBalance,calcScheduled} }),
     tab==="calendar" && h(MiniCalendar, { entries:emp.entries, isAdmin:false })
   );
 }
@@ -1596,7 +1709,7 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
   }
   async function addEmployee() {
     if (!newName.trim()) return;
-    await adminSave([...staff,{name:newName.trim(),pin:null,hireDate:new Date().toISOString().split("T")[0],weeklyHours:40,ptoOverride:null,rolloverHours:0,entries:[]}]);
+    await adminSave([...staff,{name:newName.trim(),pin:null,hireDate:localDateStr(),weeklyHours:40,ptoOverride:null,rolloverHours:0,entries:[]}]);
     setNewName(""); flash("Employee added.");
   }
   async function resetPin(name) {
@@ -1722,7 +1835,10 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                   ),
                   h('button', { className:"ghost", onClick:()=>setAdjEmp(null), style:{fontSize:12} }, "Cancel")
                 ),
-                h('p', { style:{fontSize:12,color:C.textMid,margin:"0 0 8px"} }, "Existing entries:"),
+                h('div', { style:{display:"flex",justifyContent:"space-between",alignItems:"center",margin:"0 0 8px"} },
+                  h('p', { style:{fontSize:12,color:C.textMid,margin:0} }, "Existing entries:"),
+                  h(ExportEntriesButton, { emp, calcBalance, calcEOYBalance, calcScheduled, style:{fontSize:11,padding:"3px 10px"} })
+                ),
                 (emp.entries||[]).slice().sort((a,b)=>new Date(b.date)-new Date(a.date)).map(e =>
                   h('div', { key:e.id, style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 8px",background:C.card2,borderRadius:8,marginBottom:4,fontSize:12} },
                     h('span', { style:{color:C.text} }, `${e.date} · ${fmt(e.hours)}h · `, h('span', { style:{color:C.textMid} }, e.type==="scheduled"&&new Date(e.date+"T12:00:00")<=new Date()?"taken":e.type), e.note?` · ${e.note}`:"",
@@ -1769,6 +1885,7 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                   ),
                   h('div', { style:{display:"flex",gap:6,flexWrap:"wrap"} },
                     !emp.archived && h('button', { onClick:()=>{setAdjEmp(emp.name);setEditing(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Entries"),
+                    h(ExportEntriesButton, { emp, calcBalance, calcEOYBalance, calcScheduled, label:"Export", style:{fontSize:12,padding:"5px 10px"} }),
                     !emp.archived && h('button', { onClick:()=>{startEdit(emp);setAdjEmp(null);}, style:{fontSize:12,padding:"5px 10px"} }, "Edit"),
                     !emp.archived && h('button', { className:"danger", onClick:()=>resetPin(emp.name), style:{fontSize:12,padding:"5px 10px"} }, "Reset PIN"),
                     emp.archived
