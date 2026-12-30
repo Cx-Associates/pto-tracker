@@ -220,6 +220,9 @@ function localDateStr(d) {
   d = d || new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
+// Admin adjustments: does this one correct time taken (counts in Taken YTD) or only change the balance?
+// Older admin adjustments saved before this option existed are treated as time-taken corrections.
+function adminAdjAffectsTaken(e) { return e.affectsTaken !== false; }
 // ─── Entries export (CSV laid out like My Entries) ────────────────────────────
 function csvCell(v) { const s = v===null||v===undefined ? "" : String(v); return `"${s.replace(/"/g,'""')}"`; }
 function exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, startDate, endDate) {
@@ -229,12 +232,12 @@ function exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, start
   const inYr = (emp.entries||[]).filter(e=>getPTOYear(e.date)===pty);
   const takenEntries = inYr.filter(e=>(e.type==="taken"||e.type==="scheduled")&&new Date(e.date+"T12:00:00")<=now).reduce((a,e)=>a+e.hours,0);
   const adjNet = inYr.filter(e=>e.type==="adjustment").reduce((a,e)=>a+e.hours,0);
+  const rangeLabel = `${startDate||"beginning"} to ${endDate||"latest"}`;
   const rows = [];
   rows.push(["PTO Entries Export"]);
   rows.push(["Employee", emp.name]);
   rows.push(["Exported", now.toLocaleString()]);
-  rows.push([]);
-  rows.push(["Date range", `${startDate||"beginning"} to ${endDate||"latest"}`]);
+  rows.push(["Date range", rangeLabel]);
   rows.push([]);
   rows.push([`Balance summary as of today - PTO year ${pty} (Jan 2 - Jan 1)`, "Hours"]);
   rows.push(["Rollover from last year", fmt(rollover)]);
@@ -248,7 +251,6 @@ function exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, start
   rows.push([]);
   // Entries are included when their (start) date falls within the chosen range
   const inRange = [...(emp.entries||[])].filter(e => (!startDate || e.date>=startDate) && (!endDate || e.date<=endDate));
-  const rangeLabel = `${startDate||"beginning"} to ${endDate||"latest"}`;
   const rTaken = inRange.filter(e=>e.type!=="adjustment"&&new Date(e.date+"T12:00:00")<=now).reduce((a,e)=>a+e.hours,0);
   const rSched = inRange.filter(e=>e.type==="scheduled"&&new Date(e.date+"T12:00:00")>now).reduce((a,e)=>a+e.hours,0);
   const rAdj = inRange.filter(e=>e.type==="adjustment").reduce((a,e)=>a+e.hours,0);
@@ -267,7 +269,7 @@ function exportEntriesCSV(emp, calcBalance, calcEOYBalance, calcScheduled, start
       const past = new Date(e.date+"T12:00:00")<=now;
       let type, hours, effect;
       if (e.type==="adjustment") {
-        type = "adjustment";
+        type = e.addedBy==="admin" && !adminAdjAffectsTaken(e) ? "adjustment (balance only)" : "adjustment";
         // Same display rule as My Entries: user adjustments show what they entered; admin as stored
         const display = e.addedBy==="admin" ? e.hours : -e.hours;
         hours = `${display>0?"+":""}${fmt(display)}`;
@@ -305,14 +307,14 @@ function calcTakenYTD(emp) {
     getPTOYear(e.date)===pty &&
     new Date(e.date+"T12:00:00")<=now
   ).reduce((a,e)=>a + (-e.hours), 0); // negate stored value to get user-facing value
-  // Include admin negative adjustments (e.g. go-live imports) — these represent actual time taken
+  // Admin adjustments that correct time taken (incl. go-live imports) also count. "Balance only" ones (e.g. extra PTO grants) do not.
   const adminAdjTaken = (emp.entries||[]).filter(e =>
     e.type==="adjustment" &&
     e.addedBy==="admin" &&
     getPTOYear(e.date)===pty &&
     new Date(e.date+"T12:00:00")<=now &&
-    e.hours<0
-  ).reduce((a,e)=>a+Math.abs(e.hours),0);
+    adminAdjAffectsTaken(e)
+  ).reduce((a,e)=>a + (-e.hours), 0); // adds to balance = less time taken; removes from balance = more time taken
   return r2(taken + userAdjTaken + adminAdjTaken);
 }
 
@@ -976,7 +978,8 @@ function HistoryView({emp, balance, onSave, onDelete, exportProps}) {
                       })())
                   ),
                   e.note && h('div', { style:{fontSize:12,color:C.textMid,marginTop:2} }, e.note),
-                  e.addedBy==="admin" && h('div', { style:{fontSize:11,color:C.accentText,marginTop:2} }, "Added by admin"),
+                  e.addedBy==="admin" && h('div', { style:{fontSize:11,color:C.accentText,marginTop:2} },
+                    e.type==="adjustment" && !adminAdjAffectsTaken(e) ? "Added by admin · balance only" : "Added by admin"),
                   h('div', { style:{fontSize:11,color:C.textDim,marginTop:2} }, `PTO year ${getPTOYear(e.date)}`)
                 ),
                 h('div', { style:{display:"flex",gap:6,alignItems:"center"} },
@@ -1116,6 +1119,7 @@ function AdminEntryForm({balance, onSave, onCancel, weeklyHours}) {
   const [hours, setHours]     = useState("");
   const [adjHours, setAdjHours]= useState("");
   const [adjDir, setAdjDir]   = useState("add"); // "add" or "remove"
+  const [adjKind, setAdjKind] = useState("taken"); // "taken" = corrects time taken; "balance" = balance only (e.g. PTO grant)
   const [type, setType]       = useState("taken");
   const [note, setNote]       = useState("");
   const [err, setErr]         = useState("");
@@ -1130,9 +1134,9 @@ function AdminEntryForm({balance, onSave, onCancel, weeklyHours}) {
     if (type==="adjustment") {
       const hv = parseFloat(adjHours);
       if (isNaN(hv) || hv<=0) { setErr("Enter a positive number of hours."); return; }
-      // add = negative adj (increases balance), remove = positive adj (decreases balance)
+      // Stored as entered: add = positive (increases balance), remove = negative (decreases balance)
       const signed = adjDir==="add" ? hv : -hv;
-      onSave({ date, hours:r2(signed), type:"adjustment", note, addedBy:"admin" });
+      onSave({ date, hours:r2(signed), type:"adjustment", note, addedBy:"admin", affectsTaken: adjKind==="taken" });
       return;
     }
     const hv = parseFloat(hours);
@@ -1180,6 +1184,19 @@ function AdminEntryForm({balance, onSave, onCancel, weeklyHours}) {
       ),
     type==="adjustment"
       ? h('div', null,
+          h('p', { style:{fontSize:13,color:C.textMid,margin:"0 0 8px"} }, "What is this adjustment for?"),
+          h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:6} },
+            [["taken","Correct time taken"],["balance","Balance only (e.g. extra PTO)"]].map(([k,lbl]) =>
+              h('button', { key:k, onClick:()=>{setAdjKind(k);setErr("");},
+                style:{padding:"10px 8px",borderRadius:10,fontSize:12,fontWeight:adjKind===k?600:400,
+                  background:adjKind===k?`${C.accent}33`:"transparent",
+                  border:adjKind===k?`1.5px solid ${C.accent}`:`1px solid ${C.border}`,
+                  color:adjKind===k?C.accentText:C.textMid} }, lbl))
+          ),
+          h('p', { style:{fontSize:11,color:C.textDim,margin:"0 0 12px"} },
+            adjKind==="taken"
+              ? "Fixes hours logged wrong. Changes both the balance and Taken YTD. Example: logged 3.5, actually took 2.5 → Add 1 hour."
+              : "Changes the balance only. Taken YTD is not affected. Example: one-time extra PTO."),
           h('p', { style:{fontSize:13,color:C.textMid,margin:"0 0 12px"} }, "Adjust this employee\'s balance:"),
           h('div', { style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:12} },
             h('button', { onClick:()=>{setAdjDir("add");setErr("");},
@@ -1841,12 +1858,14 @@ function AdminScreen({staff: initialStaff, sessionPin, calcBalance, calcEOYBalan
                 ),
                 (emp.entries||[]).slice().sort((a,b)=>new Date(b.date)-new Date(a.date)).map(e =>
                   h('div', { key:e.id, style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 8px",background:C.card2,borderRadius:8,marginBottom:4,fontSize:12} },
-                    h('span', { style:{color:C.text} }, `${e.date} · ${fmt(e.hours)}h · `, h('span', { style:{color:C.textMid} }, e.type==="scheduled"&&new Date(e.date+"T12:00:00")<=new Date()?"taken":e.type), e.note?` · ${e.note}`:"",
-                      e.type==="adjustment" && e.addedBy==="admin" && h('span', { style:{color:C.textDim,marginLeft:4} }, "(read-only)")
+                    h('span', { style:{color:C.text} }, e.type==="adjustment" && e.addedBy==="admin"
+                        ? `${e.date} · ${e.hours>0?"+":""}${fmt(e.hours)}h (${e.hours>0?"adds to":"removes from"} balance${adminAdjAffectsTaken(e)?"":", balance only"}) · `
+                        : e.type==="adjustment"
+                          ? `${e.date} · ${-e.hours>0?"+":""}${fmt(-e.hours)}h time taken (employee) · `
+                          : `${e.date} · ${fmt(e.hours)}h · `, h('span', { style:{color:C.textMid} }, e.type==="scheduled"&&new Date(e.date+"T12:00:00")<=new Date()?"taken":e.type), e.note?` · ${e.note}`:""
                     ),
-                    e.type==="adjustment" && e.addedBy==="admin"
-                      ? h('span', { style:{fontSize:11,color:C.textDim,padding:"2px 8px"} }, "—")
-                      : h('button', { className:"danger", onClick:()=>deleteEmpEntry(emp.name,e.id), style:{fontSize:11,padding:"2px 8px"} }, "×")
+                    // Admin can remove any entry (including admin adjustments) after confirming
+                    h(RemoveButton, { onConfirm:()=>deleteEmpEntry(emp.name,e.id) })
                   )
                 ),
                 h('div', { style:{borderTop:`1px solid ${C.border}`,marginTop:"1rem",paddingTop:"1rem"} },
